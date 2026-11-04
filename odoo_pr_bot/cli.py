@@ -13,7 +13,9 @@ import uvicorn
 
 from odoo_pr_bot.config import BotConfig
 from odoo_pr_bot.engine import evaluate_pull_request, format_markdown_report
+from odoo_pr_bot.github_client import GitHubClient
 from odoo_pr_bot.models import ChangedFile, PRContext, Severity
+from odoo_pr_bot.runbot import launch_ephemeral_runbot
 from odoo_pr_bot.webhook_server import (
     handle_comment_commands,
     handle_pr_review_flow,
@@ -251,7 +253,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Esegue il bot leggendo automaticamente il contesto GitHub Actions",
     )
 
-    # 5. serve (Webhook Server FastAPI)
+    # 5. runbot (avvio diretto Runbot per una PR)
+    rb_p = sub.add_parser(
+        "runbot",
+        help="Avvia un Runbot Odoo effimero con tunnel HTTPS per una PR e posta il link",
+    )
+    rb_p.add_argument("--repo", required=True, help="Repository nel formato owner/repo")
+    rb_p.add_argument("--pr", required=True, type=int, help="Numero della Pull Request")
+    rb_p.add_argument(
+        "--duration",
+        type=int,
+        default=int(os.getenv("RUNBOT_DURATION_MINUTES", "30")),
+        help="Durata in minuti della sessione Runbot (default: 30)",
+    )
+
+    # 6. serve (Webhook Server FastAPI)
     srv_p = sub.add_parser("serve", help="Avvia il server Webhook FastAPI")
     srv_p.add_argument("--host", default="0.0.0.0", help="Host di ascolto")
     srv_p.add_argument(
@@ -277,6 +293,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "github-action":
         return asyncio.run(run_github_action_mode())
+
+    if args.command == "runbot":
+        config = BotConfig()
+
+        async def _run_rb() -> int:
+            gh = GitHubClient(config)
+            pr = await gh.build_pr_context(args.repo, args.pr)
+            return await launch_ephemeral_runbot(
+                pr=pr,
+                config=config,
+                workspace_dir=Path.cwd(),
+                duration_minutes=args.duration,
+            )
+
+        return asyncio.run(_run_rb())
 
     if args.command == "serve":
         uvicorn.run("odoo_pr_bot.webhook_server:app", host=args.host, port=args.port)

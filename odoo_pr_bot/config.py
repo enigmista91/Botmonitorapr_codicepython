@@ -81,6 +81,15 @@ class BotConfig:
         default_factory=lambda: os.getenv("AI_MODEL", "gemini-2.5-flash")
     )
 
+    # Configurazione Runbot Effimero su GitHub Actions
+    runbot_auto_start: bool = field(
+        default_factory=lambda: os.getenv("RUNBOT_AUTO_START", "false").lower()
+        in ("1", "true", "yes")
+    )
+    runbot_duration_minutes: int = field(
+        default_factory=lambda: int(os.getenv("RUNBOT_DURATION_MINUTES", "30"))
+    )
+
     def resolve_series_for_branch(self, base_branch: str | None) -> str:
         """Determina la serie Odoo target in base al branch della PR (18.0, 19.0, 20.0)."""
         if base_branch:

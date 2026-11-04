@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
@@ -12,6 +13,7 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from odoo_pr_bot.config import BotConfig
 from odoo_pr_bot.engine import evaluate_pull_request, format_markdown_report
 from odoo_pr_bot.github_client import GitHubClient
+from odoo_pr_bot.runbot import launch_ephemeral_runbot
 from odoo_pr_bot.workflow.commands import (
     BotCommand,
     format_help_message,
@@ -165,6 +167,13 @@ async def handle_pr_review_flow(
     if post_full_review:
         md_summary = format_markdown_report(pr, report, config)
         await gh.post_inline_review(pr, report.findings, md_summary)
+        if config.runbot_auto_start and report.passed:
+            await launch_ephemeral_runbot(
+                pr=pr,
+                config=config,
+                workspace_dir=Path.cwd(),
+                duration_minutes=config.runbot_duration_minutes,
+            )
 
 
 async def handle_comment_commands(
@@ -187,6 +196,27 @@ async def handle_comment_commands(
         elif cmd.action == "review":
             await handle_pr_review_flow(
                 repo_full_name, pr_number, config, post_full_review=True
+            )
+
+        elif cmd.action == "runbot":
+            pr = await gh.build_pr_context(repo_full_name, pr_number)
+            duration = (
+                min(int(cmd.arg), 120)
+                if (cmd.arg and cmd.arg.isdigit())
+                else config.runbot_duration_minutes
+            )
+            await gh.post_issue_comment(
+                repo_full_name,
+                pr_number,
+                f"⏳ **Avvio Runbot in corso...** Sto preparando un container Odoo `{config.resolve_series_for_branch(pr.base_branch)}` "
+                f"con PostgreSQL e installando i moduli della PR (durata sessione: **{duration} minuti**). "
+                "Tra circa 60-90 secondi pubblicherò qui sotto il link HTTPS diretto per la review funzionale.",
+            )
+            await launch_ephemeral_runbot(
+                pr=pr,
+                config=config,
+                workspace_dir=Path.cwd(),
+                duration_minutes=duration,
             )
 
         elif cmd.action == "rebase":

@@ -60,6 +60,16 @@ def parse_comment_commands(
             commands.append(
                 BotCommand(prefix=prefix, action="rebase", arg=None, raw_line=line.strip())
             )
+        elif action == "runbot":
+            minutes_arg = arg if (arg and arg.isdigit()) else None
+            commands.append(
+                BotCommand(
+                    prefix=prefix,
+                    action="runbot",
+                    arg=minutes_arg,
+                    raw_line=line.strip(),
+                )
+            )
         elif action == "merge":
             bump_mode = arg if arg in VALID_BUMP_MODES else "nobump"
             commands.append(
@@ -93,6 +103,7 @@ def format_help_message(prefixes: list[str] | None = None) -> str:
         "| Comando | Descrizione |\n"
         "| :--- | :--- |\n"
         f"| `{main_prefix} review` | Esegue nuovamente l'analisi statica Odoo (18.0/19.0/20.0), il controllo ACL e la review AI |\n"
+        f"| `{main_prefix} runbot [minuti]` | Avvia un'istanza **Runbot Odoo** temporanea in HTTPS con i moduli della PR installati per la review funzionale (default: 30 min) |\n"
         f"| `{main_prefix} rebase` | Esegue il rebase del branch della PR sul branch di destinazione (`18.0`, `19.0`, `20.0`) |\n"
         f"| `{main_prefix} bump patch` | Incrementa la versione patch (`X.Y.Z+1`) nei `__manifest__.py` dei moduli toccati |\n"
         f"| `{main_prefix} bump minor` | Incrementa la versione minor (`X.Y+1.0`) nei `__manifest__.py` dei moduli toccati |\n"

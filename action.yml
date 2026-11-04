@@ -42,6 +42,14 @@ inputs:
     description: "API Key per OpenAI (opzionale)"
     required: false
     default: ""
+  runbot_auto_start:
+    description: "Se true, avvia automaticamente il Runbot ad ogni apertura/aggiornamento PR"
+    required: false
+    default: "false"
+  runbot_duration_minutes:
+    description: "Durata in minuti dell'istanza Runbot (default: 30)"
+    required: false
+    default: "30"
 
 runs:
   using: "composite"
@@ -70,5 +78,7 @@ runs:
         AI_PROVIDER: ${{ inputs.ai_provider }}
         GEMINI_API_KEY: ${{ inputs.gemini_api_key }}
         OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+        RUNBOT_AUTO_START: ${{ inputs.runbot_auto_start }}
+        RUNBOT_DURATION_MINUTES: ${{ inputs.runbot_duration_minutes }}
       run: |
         "${{ runner.temp }}/odoo-bot-venv/bin/python" -m odoo_pr_bot.cli github-action

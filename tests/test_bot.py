@@ -20,6 +20,10 @@ from odoo_pr_bot.cli import run_precommit_hook
 from odoo_pr_bot.config import BotConfig
 from odoo_pr_bot.engine import evaluate_pull_request, format_markdown_report
 from odoo_pr_bot.models import ChangedFile, PRContext, Severity
+from odoo_pr_bot.runbot import (
+    detect_pr_addon_names,
+    format_runbot_ready_comment,
+)
 from odoo_pr_bot.webhook_server import verify_webhook_signature
 from odoo_pr_bot.workflow.commands import parse_comment_commands
 from odoo_pr_bot.workflow.oca_labels import compute_oca_label_changes
@@ -170,16 +174,18 @@ def test_parse_comment_commands() -> None:
 Ottimo lavoro sulla PR!
 > /bot merge major
 /bot review
+/ocabot runbot 45
 /ocabot rebase
 /ocabot bump minor
 /bot merge patch
 """
     cmds = parse_comment_commands(comment)
-    assert len(cmds) == 4
+    assert len(cmds) == 5
     assert (cmds[0].action, cmds[0].arg) == ("review", None)
-    assert (cmds[1].action, cmds[1].arg) == ("rebase", None)
-    assert (cmds[2].action, cmds[2].arg) == ("bump", "minor")
-    assert (cmds[3].action, cmds[3].arg) == ("merge", "patch")
+    assert (cmds[1].action, cmds[1].arg) == ("runbot", "45")
+    assert (cmds[2].action, cmds[2].arg) == ("rebase", None)
+    assert (cmds[3].action, cmds[3].arg) == ("bump", "minor")
+    assert (cmds[4].action, cmds[4].arg) == ("merge", "patch")
 
 
 @pytest.mark.asyncio
@@ -283,4 +289,32 @@ async def test_precommit_cli_hook(tmp_path) -> None:
     )
     exit_code = await run_precommit_hook([str(manifest_file)], series="18.0")
     assert exit_code == 0
+
+
+def test_runbot_helpers() -> None:
+    pr = PRContext(
+        repo_full_name="enigmista91/Botmonitorapr_codicepython",
+        pr_number=42,
+        title="[18.0][ADD] sale_order_custom",
+        base_branch="18.0",
+        changed_files=[
+            ChangedFile(filename="sale_order_custom/__manifest__.py"),
+            ChangedFile(filename="sale_order_custom/models/sale_order.py"),
+        ],
+    )
+    mods = detect_pr_addon_names(pr)
+    assert mods == ["sale_order_custom"]
+
+    comment_md = format_runbot_ready_comment(
+        pr=pr,
+        public_url="https://demo-odoo-pr-42.trycloudflare.com",
+        db_name="runbot_pr_42",
+        series="18.0",
+        installed_modules=mods,
+        duration_minutes=30,
+    )
+    assert "https://demo-odoo-pr-42.trycloudflare.com/web/login?db=runbot_pr_42" in comment_md
+    assert "`sale_order_custom`" in comment_md
+    assert "`admin`" in comment_md
+
 
