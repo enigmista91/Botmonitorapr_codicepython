@@ -9,7 +9,10 @@ import tempfile
 from typing import Any
 import httpx
 
-from odoo_pr_bot.analyzers.manifest_analyzer import bump_manifest_version
+from odoo_pr_bot.analyzers.manifest_analyzer import (
+    bump_manifest_version,
+    extract_module_name_from_path,
+)
 from odoo_pr_bot.config import BotConfig
 from odoo_pr_bot.models import ChangedFile, PRContext, ReviewFinding, Severity
 
@@ -104,6 +107,33 @@ class GitHubClient:
                         deletions=f_item.get("deletions", 0),
                     )
                 )
+
+            # Carica come contesto il __manifest__.py dei moduli toccati anche se non modificato nella PR
+            # (per leggere sempre versione, licenza, maintainers e lista data/ACL come oca-github-bot)
+            existing_paths = {cf.filename for cf in changed_files}
+            touched_roots: set[str] = set()
+            for cf in changed_files:
+                if cf.status == "removed":
+                    continue
+                _, mod_root = extract_module_name_from_path(cf.filename)
+                if mod_root:
+                    touched_roots.add(mod_root)
+
+            for mod_root in sorted(touched_roots):
+                manifest_rel = f"{mod_root}/__manifest__.py"
+                if manifest_rel not in existing_paths:
+                    m_content = await self._fetch_file_content(
+                        client, repo_full_name, manifest_rel, head_sha
+                    )
+                    if m_content:
+                        changed_files.append(
+                            ChangedFile(
+                                filename=manifest_rel,
+                                status="context",
+                                patch="",
+                                content=m_content,
+                            )
+                        )
 
             return PRContext(
                 repo_full_name=repo_full_name,

@@ -177,17 +177,19 @@ Ottimo lavoro sulla PR!
 > /bot merge major
 /bot review
 /ocabot runbot 45
+/bot runbot  60m
 /ocabot rebase
 /ocabot bump minor
 /bot merge patch
 """
     cmds = parse_comment_commands(comment)
-    assert len(cmds) == 5
+    assert len(cmds) == 6
     assert (cmds[0].action, cmds[0].arg) == ("review", None)
     assert (cmds[1].action, cmds[1].arg) == ("runbot", "45")
-    assert (cmds[2].action, cmds[2].arg) == ("rebase", None)
-    assert (cmds[3].action, cmds[3].arg) == ("bump", "minor")
-    assert (cmds[4].action, cmds[4].arg) == ("merge", "patch")
+    assert (cmds[2].action, cmds[2].arg) == ("runbot", "60")
+    assert (cmds[3].action, cmds[3].arg) == ("rebase", None)
+    assert (cmds[4].action, cmds[4].arg) == ("bump", "minor")
+    assert (cmds[5].action, cmds[5].arg) == ("merge", "patch")
 
 
 @pytest.mark.asyncio

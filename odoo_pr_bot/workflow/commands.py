@@ -61,7 +61,11 @@ def parse_comment_commands(
                 BotCommand(prefix=prefix, action="rebase", arg=None, raw_line=line.strip())
             )
         elif action == "runbot":
-            minutes_arg = arg if (arg and arg.isdigit()) else None
+            minutes_arg = None
+            if arg:
+                m_dur = re.fullmatch(r"(\d+)(?:m|min)?", arg)
+                if m_dur:
+                    minutes_arg = m_dur.group(1)
             commands.append(
                 BotCommand(
                     prefix=prefix,

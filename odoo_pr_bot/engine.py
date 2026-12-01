@@ -63,7 +63,10 @@ async def evaluate_pull_request(
                 mod_info.has_security_csv = existing.has_security_csv
                 mod_info.has_readme = existing.has_readme
             report.modules[mod_info.name] = mod_info
-            report.findings.extend(m_findings)
+            # Se il manifest è stato caricato solo come contesto (non modificato nella PR),
+            # estraiamo comunque metadati e maintainer ma non aggiungiamo errori su file non toccati
+            if cf.status != "context":
+                report.findings.extend(m_findings)
 
         # b) File Python (.py)
         elif cf.filename.endswith(".py"):
