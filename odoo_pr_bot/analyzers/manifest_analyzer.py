@@ -41,10 +41,13 @@ def extract_module_name_from_path(file_path: str) -> tuple[str | None, str | Non
     """Estrae il nome del modulo Odoo e il suo root path dal percorso del file."""
     normalized = file_path.replace("\\", "/").strip("/")
     parts = normalized.split("/")
-    if not parts:
+    # Un file direttamente nella root del repository (es. README.md, setup.py) non è un modulo Odoo
+    if len(parts) < 2:
         return None, None
 
-    if parts[0] in ("addons", "odoo/addons", "custom_addons") and len(parts) >= 2:
+    if parts[0] in ("addons", "odoo/addons", "custom_addons"):
+        if len(parts) < 3:
+            return None, None
         return parts[1], f"{parts[0]}/{parts[1]}"
     if parts[0].startswith("."):
         return None, None

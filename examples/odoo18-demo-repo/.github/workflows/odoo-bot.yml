@@ -1,0 +1,35 @@
+name: Odoo PR Bot & Runbot (18.0)
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
+    branches: ["18.0", "19.0", "20.0", "main"]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+
+jobs:
+  odoo-bot:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       (contains(github.event.comment.body, '/bot') || contains(github.event.comment.body, '/ocabot')))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Odoo PR Bot
+        uses: enigmista91/Botmonitorapr_codicepython@main
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          target_odoo_series: "18.0"
+          supported_odoo_series: "18.0,19.0,20.0"
+          runbot_auto_start: "false"
+          runbot_duration_minutes: "30"
+          runbot_tunnel_provider: "auto"
+          # Opzionale: imposta GEMINI_API_KEY nei Secrets dell'organizzazione Nexapp per la review AI
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}

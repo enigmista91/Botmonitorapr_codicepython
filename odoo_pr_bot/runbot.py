@@ -164,6 +164,7 @@ async def launch_ephemeral_runbot(
     net_name = f"runbot_net_{pr.pr_number}"
     pg_container = f"runbot_pg_{pr.pr_number}"
     odoo_container = f"runbot_odoo_{pr.pr_number}"
+    data_volume = f"runbot_data_{pr.pr_number}"
     cmd_prefix = config.command_prefixes[0] if config.command_prefixes else "/ocabot"
 
     modules = detect_pr_addon_names(pr, workspace_dir)
@@ -178,11 +179,12 @@ async def launch_ephemeral_runbot(
         modules = detect_pr_addon_names(pr, addons_mount_dir)
         init_modules_csv = ",".join(["base"] + modules) if modules else "base"
 
-        # Pulizia preventiva di eventuali container residui
-        _cleanup_containers(pg_container, odoo_container, net_name)
+        # Pulizia preventiva di eventuali container/volumi residui
+        _cleanup_containers(pg_container, odoo_container, net_name, data_volume)
 
-        # 1. Creazione rete Docker e avvio PostgreSQL
+        # 1. Creazione rete Docker, volume filestore e avvio PostgreSQL
         _run_cmd(["docker", "network", "create", net_name], check=True)
+        _run_cmd(["docker", "volume", "create", data_volume], check=True)
         _run_cmd(
             [
                 "docker",
@@ -212,7 +214,9 @@ async def launch_ephemeral_runbot(
                 break
             await asyncio.sleep(1)
 
-        # Assicura permessi di lettura sui moduli montati
+        # Assicura permessi di lettura sui moduli montati (inclusa la directory temporanea padre)
+        if temp_checkout_dir:
+            _run_cmd(["chmod", "-R", "a+rX", temp_checkout_dir])
         _run_cmd(["chmod", "-R", "a+rX", str(addons_mount_dir)])
 
         # 2. Inizializzazione DB e installazione moduli della PR (--stop-after-init)
@@ -225,6 +229,8 @@ async def launch_ephemeral_runbot(
                 net_name,
                 "-v",
                 f"{addons_mount_dir}:/mnt/extra-addons:ro",
+                "-v",
+                f"{data_volume}:/var/lib/odoo",
                 "-e",
                 f"HOST={pg_container}",
                 "-e",
@@ -232,13 +238,12 @@ async def launch_ephemeral_runbot(
                 "-e",
                 "PASSWORD=odoo",
                 odoo_image,
-                "odoo",
-                "--addons-path=/mnt/extra-addons",
+                "--",
+                "--addons-path=/usr/lib/python3/dist-packages/odoo/addons,/mnt/extra-addons",
                 "-d",
                 db_name,
                 "-i",
                 init_modules_csv,
-                "--without-demo=False",
                 "--stop-after-init",
             ]
         )
@@ -268,6 +273,8 @@ async def launch_ephemeral_runbot(
                 "8069:8069",
                 "-v",
                 f"{addons_mount_dir}:/mnt/extra-addons:ro",
+                "-v",
+                f"{data_volume}:/var/lib/odoo",
                 "-e",
                 f"HOST={pg_container}",
                 "-e",
@@ -275,8 +282,8 @@ async def launch_ephemeral_runbot(
                 "-e",
                 "PASSWORD=odoo",
                 odoo_image,
-                "odoo",
-                "--addons-path=/mnt/extra-addons",
+                "--",
+                "--addons-path=/usr/lib/python3/dist-packages/odoo/addons,/mnt/extra-addons",
                 f"--db-filter=^{db_name}$",
                 "--proxy-mode",
             ],
@@ -360,7 +367,7 @@ async def launch_ephemeral_runbot(
                 tunnel_proc.wait(timeout=5)
             except Exception:
                 tunnel_proc.kill()
-        _cleanup_containers(pg_container, odoo_container, net_name)
+        _cleanup_containers(pg_container, odoo_container, net_name, data_volume)
         if temp_checkout_dir:
             shutil.rmtree(temp_checkout_dir, ignore_errors=True)
 
@@ -551,25 +558,55 @@ def _prepare_pr_addons_dir(
     config: BotConfig,
     workspace_dir: Path,
 ) -> tuple[Path, str | None]:
-    """Assicura che i file montati in Odoo appartengano al commit/branch della PR."""
-    if pr.head_branch and pr.repo_full_name and config.github_token:
+    """Assicura che i file montati in Odoo appartengano al commit/branch della PR (anche da fork)."""
+    if pr.repo_full_name and config.github_token:
         tmpdir = tempfile.mkdtemp(prefix=f"runbot_pr_{pr.pr_number}_")
-        head_repo = pr.head_repo_full_name or pr.repo_full_name
-        clone_url = (
-            f"https://x-access-token:{config.github_token}@github.com/{head_repo}.git"
-        )
-        res = _run_cmd(
-            [
-                "git",
-                "clone",
-                "--depth=1",
-                "--branch",
-                pr.head_branch,
-                clone_url,
-                tmpdir,
-            ]
-        )
-        if res.returncode == 0:
+        cloned_ok = False
+
+        # 1. Prova prima il ref PR diretto sul repo base (funziona sia su branch interni sia su fork)
+        if pr.pr_number:
+            base_url = (
+                f"https://x-access-token:{config.github_token}@github.com/{pr.repo_full_name}.git"
+            )
+            init_res = _run_cmd(["git", "init", tmpdir])
+            if init_res.returncode == 0:
+                fetch_res = _run_cmd(
+                    [
+                        "git",
+                        "-C",
+                        tmpdir,
+                        "fetch",
+                        "--depth=1",
+                        base_url,
+                        f"pull/{pr.pr_number}/head:pr_head",
+                    ]
+                )
+                if fetch_res.returncode == 0:
+                    co_res = _run_cmd(["git", "-C", tmpdir, "checkout", "pr_head"])
+                    cloned_ok = co_res.returncode == 0
+
+        # 2. Fallback: clone diretto del branch head
+        if not cloned_ok and pr.head_branch:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            tmpdir = tempfile.mkdtemp(prefix=f"runbot_pr_{pr.pr_number}_")
+            head_repo = pr.head_repo_full_name or pr.repo_full_name
+            clone_url = (
+                f"https://x-access-token:{config.github_token}@github.com/{head_repo}.git"
+            )
+            res = _run_cmd(
+                [
+                    "git",
+                    "clone",
+                    "--depth=1",
+                    "--branch",
+                    pr.head_branch,
+                    clone_url,
+                    tmpdir,
+                ]
+            )
+            cloned_ok = res.returncode == 0
+
+        if cloned_ok:
             cloned_path = Path(tmpdir).resolve()
             if (cloned_path / "addons").is_dir():
                 return (cloned_path / "addons").resolve(), tmpdir
@@ -612,10 +649,17 @@ def _ensure_cloudflared_binary() -> str:
     return str(target)
 
 
-def _cleanup_containers(pg_container: str, odoo_container: str, net_name: str) -> None:
-    """Rimuove container e rete Docker del Runbot."""
+def _cleanup_containers(
+    pg_container: str,
+    odoo_container: str,
+    net_name: str,
+    data_volume: str | None = None,
+) -> None:
+    """Rimuove container, rete e volume Docker del Runbot."""
     _run_cmd(["docker", "rm", "-f", odoo_container, pg_container])
     _run_cmd(["docker", "network", "rm", net_name])
+    if data_volume:
+        _run_cmd(["docker", "volume", "rm", "-f", data_volume])
 
 
 def _run_cmd(

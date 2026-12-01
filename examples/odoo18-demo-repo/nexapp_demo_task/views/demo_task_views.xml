@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_nexapp_demo_task_list" model="ir.ui.view">
+        <field name="name">nexapp.demo.task.list</field>
+        <field name="model">nexapp.demo.task</field>
+        <field name="arch" type="xml">
+            <list string="Nexapp Demo Tasks" decoration-success="state == 'done'" decoration-info="state == 'in_progress'">
+                <field name="priority" widget="priority"/>
+                <field name="code"/>
+                <field name="name"/>
+                <field name="user_id" widget="many2one_avatar_user"/>
+                <field name="state" widget="badge"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_nexapp_demo_task_form" model="ir.ui.view">
+        <field name="name">nexapp.demo.task.form</field>
+        <field name="model">nexapp.demo.task</field>
+        <field name="arch" type="xml">
+            <form string="Nexapp Demo Task">
+                <header>
+                    <button name="action_start" string="Avvia" type="object" class="oe_highlight" invisible="state != 'draft'"/>
+                    <button name="action_done" string="Completa" type="object" class="oe_highlight" invisible="state != 'in_progress'"/>
+                    <button name="action_reset_draft" string="Torna in Bozza" type="object" invisible="state == 'draft'"/>
+                    <field name="state" widget="statusbar" statusbar_visible="draft,in_progress,done"/>
+                </header>
+                <sheet>
+                    <div class="oe_title">
+                        <h1>
+                            <field name="name" placeholder="Titolo del task..."/>
+                        </h1>
+                    </div>
+                    <group>
+                        <group>
+                            <field name="code"/>
+                            <field name="priority" widget="priority"/>
+                        </group>
+                        <group>
+                            <field name="user_id"/>
+                            <field name="active" invisible="1"/>
+                        </group>
+                    </group>
+                    <notebook>
+                        <page string="Descrizione">
+                            <field name="description" placeholder="Note operative..."/>
+                        </page>
+                    </notebook>
+                </sheet>
+                <chatter/>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_nexapp_demo_task" model="ir.actions.act_window">
+        <field name="name">Demo Tasks</field>
+        <field name="res_model">nexapp.demo.task</field>
+        <field name="view_mode">list,form</field>
+    </record>
+
+    <menuitem
+        id="menu_nexapp_demo_root"
+        name="Nexapp Demo"
+        sequence="90"
+    />
+
+    <menuitem
+        id="menu_nexapp_demo_task"
+        name="Tasks"
+        parent="menu_nexapp_demo_root"
+        action="action_nexapp_demo_task"
+        sequence="10"
+    />
+</odoo>
