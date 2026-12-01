@@ -1,4 +1,4 @@
-"""Gestore Runbot effimero per GitHub Actions (Odoo 18.0, 19.0, 20.0 + Cloudflare HTTPS Tunnel)."""
+"""Gestore Runbot effimero per GitHub Actions (Odoo 18.0, 19.0, 20.0 + Tunnel HTTPS con fallback)."""
 
 from __future__ import annotations
 
@@ -7,11 +7,14 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+
+import httpx
 
 from odoo_pr_bot.analyzers.manifest_analyzer import extract_module_name_from_path
 from odoo_pr_bot.config import BotConfig
@@ -21,6 +24,16 @@ from odoo_pr_bot.models import PRContext
 logger = logging.getLogger(__name__)
 
 TRYCLOUDFLARE_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+LOCALHOST_RUN_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.lhr\.life")
+SERVEO_URL_RE = re.compile(
+    r"https://[a-zA-Z0-9-]+\.(?:serveo\.net|serveousercontent\.com)"
+)
+
+TUNNEL_URL_REGEXES = {
+    "cloudflare": TRYCLOUDFLARE_URL_RE,
+    "localhost.run": LOCALHOST_RUN_URL_RE,
+    "serveo": SERVEO_URL_RE,
+}
 
 # Mappa immagini Docker ufficiali / community per le serie supportate
 ODOO_DOCKER_IMAGES = {
@@ -38,9 +51,11 @@ def detect_pr_addon_names(pr: PRContext, workspace_dir: Path | None = None) -> l
             continue
         mod_name, _ = extract_module_name_from_path(cf.filename)
         if mod_name and not mod_name.startswith("."):
-            if workspace_dir is None or (workspace_dir / mod_name / "__manifest__.py").is_file() or (
-                workspace_dir / "addons" / mod_name / "__manifest__.py"
-            ).is_file():
+            if (
+                workspace_dir is None
+                or (workspace_dir / mod_name / "__manifest__.py").is_file()
+                or (workspace_dir / "addons" / mod_name / "__manifest__.py").is_file()
+            ):
                 modules.add(mod_name)
 
     if not modules and workspace_dir and workspace_dir.is_dir():
@@ -52,6 +67,25 @@ def detect_pr_addon_names(pr: PRContext, workspace_dir: Path | None = None) -> l
     return sorted(modules)
 
 
+def extract_tunnel_url(provider: str, log_content: str) -> str | None:
+    """Estrae l'URL pubblico HTTPS dall'output testuale del provider di tunnel."""
+    regex = TUNNEL_URL_REGEXES.get(provider)
+    if not regex:
+        return None
+    match = regex.search(log_content)
+    return match.group(0) if match else None
+
+
+def resolve_tunnel_providers(provider_setting: str = "auto") -> list[str]:
+    """Restituisce l'elenco ordinato dei provider di tunnel da tentare."""
+    cleaned = (provider_setting or "auto").strip().lower()
+    if cleaned in ("", "auto"):
+        return ["cloudflare", "localhost.run", "serveo"]
+    if cleaned in TUNNEL_URL_REGEXES:
+        return [cleaned]
+    return ["cloudflare", "localhost.run", "serveo"]
+
+
 def format_runbot_ready_comment(
     pr: PRContext,
     public_url: str,
@@ -60,6 +94,7 @@ def format_runbot_ready_comment(
     installed_modules: list[str],
     duration_minutes: int,
     command_prefix: str = "/ocabot",
+    tunnel_provider: str = "cloudflare",
 ) -> str:
     """Genera il commento Markdown con il link e le credenziali del Runbot per la review funzionale."""
     expires_at = (
@@ -75,6 +110,7 @@ def format_runbot_ready_comment(
         "| Parametro | Valore |\n"
         "| :--- | :--- |\n"
         f"| **URL Runbot (HTTPS)** | {login_url} |\n"
+        f"| **Provider Tunnel** | `{tunnel_provider}` |\n"
         f"| **Versione Odoo** | `{series}` |\n"
         f"| **Database** | `{db_name}` |\n"
         f"| **Moduli Installati** | {mods_str} |\n"
@@ -90,13 +126,14 @@ def format_runbot_failed_comment(
     series: str,
     modules: list[str],
     error_log: str,
+    stage: str = "installazione moduli",
 ) -> str:
-    """Genera il commento di errore se l'installazione del modulo nel Runbot fallisce."""
+    """Genera il commento di errore se l'avvio del Runbot o del tunnel fallisce."""
     mods_str = ", ".join(f"`{m}`" for m in modules) if modules else "`base`"
     snippet = error_log[-2500:] if len(error_log) > 2500 else error_log
     return (
         f"## ❌ Errore Avvio Runbot Odoo `{series}` (PR #{pr.pr_number})\n\n"
-        f"L'installazione dei moduli {mods_str} sul database di test ha restituito un errore:\n\n"
+        f"Si è verificato un errore durante la fase di **{stage}** per i moduli {mods_str}:\n\n"
         f"```text\n{snippet}\n```\n"
     )
 
@@ -130,8 +167,6 @@ async def launch_ephemeral_runbot(
     cmd_prefix = config.command_prefixes[0] if config.command_prefixes else "/ocabot"
 
     modules = detect_pr_addon_names(pr, workspace_dir)
-    init_modules_csv = ",".join(["base"] + modules) if modules else "base"
-
     tunnel_proc: subprocess.Popen | None = None
     temp_checkout_dir: str | None = None
 
@@ -169,7 +204,7 @@ async def launch_ephemeral_runbot(
         )
 
         # Attendi che PostgreSQL sia pronto
-        for _ in range(20):
+        for _ in range(25):
             res = _run_cmd(
                 ["docker", "exec", pg_container, "pg_isready", "-U", "odoo"]
             )
@@ -213,7 +248,9 @@ async def launch_ephemeral_runbot(
             await gh.post_issue_comment(
                 pr.repo_full_name,
                 pr.pr_number,
-                format_runbot_failed_comment(pr, series, modules, combined_init_logs),
+                format_runbot_failed_comment(
+                    pr, series, modules, combined_init_logs, stage="installazione moduli"
+                ),
             )
             return 1
 
@@ -246,36 +283,48 @@ async def launch_ephemeral_runbot(
             check=True,
         )
 
-        # 4. Avvio Cloudflare Quick Tunnel per esporre http://localhost:8069 in HTTPS
-        cloudflared_bin = _ensure_cloudflared_binary()
-        tunnel_log_path = workspace_dir / ".runbot_tunnel.log"
-        tunnel_log_file = open(tunnel_log_path, "w+", encoding="utf-8")
-        tunnel_proc = subprocess.Popen(
-            [
-                cloudflared_bin,
-                "tunnel",
-                "--url",
-                "http://localhost:8069",
-                "--no-autoupdate",
-            ],
-            stdout=tunnel_log_file,
-            stderr=subprocess.STDOUT,
+        # Attendi che Odoo risponda davvero su http://127.0.0.1:8069 prima di aprire il tunnel
+        odoo_ready, odoo_err_logs = await _wait_for_odoo_ready(
+            odoo_container, local_port=8069, timeout_seconds=45
+        )
+        if not odoo_ready:
+            await gh.post_issue_comment(
+                pr.repo_full_name,
+                pr.pr_number,
+                format_runbot_failed_comment(
+                    pr,
+                    series,
+                    modules,
+                    odoo_err_logs or "Odoo non ha risposto sulla porta 8069 entro 45 secondi.",
+                    stage="avvio server Odoo",
+                ),
+            )
+            return 1
+
+        # 4. Avvio Tunnel HTTPS pubblico (Cloudflare HTTP/2 + fallback automatico localhost.run / serveo)
+        tunnel_proc, public_url, provider_used, tunnel_diag = await _start_public_tunnel(
+            provider_setting=config.runbot_tunnel_provider,
+            local_port=8069,
         )
 
-        public_url: str | None = None
-        for _ in range(30):
-            await asyncio.sleep(1)
-            tunnel_log_file.flush()
-            content = tunnel_log_path.read_text(encoding="utf-8", errors="replace")
-            match = TRYCLOUDFLARE_URL_RE.search(content)
-            if match:
-                public_url = match.group(0)
-                break
-
-        if not public_url:
-            raise RuntimeError(
-                "Impossibile ottenere l'URL pubblico HTTPS da cloudflared."
+        if not public_url or not tunnel_proc:
+            error_msg = (
+                "Impossibile ottenere un URL pubblico HTTPS da nessuno dei provider di tunnel.\n\n"
+                f"{tunnel_diag}"
             )
+            print(error_msg, flush=True)
+            await gh.post_issue_comment(
+                pr.repo_full_name,
+                pr.pr_number,
+                format_runbot_failed_comment(
+                    pr,
+                    series,
+                    modules,
+                    error_msg,
+                    stage="apertura tunnel HTTPS",
+                ),
+            )
+            raise RuntimeError(error_msg)
 
         # 5. Pubblica il commento con URL e credenziali sulla PR
         ready_msg = format_runbot_ready_comment(
@@ -286,6 +335,7 @@ async def launch_ephemeral_runbot(
             installed_modules=modules,
             duration_minutes=duration_minutes,
             command_prefix=cmd_prefix,
+            tunnel_provider=provider_used or "cloudflare",
         )
         await gh.post_issue_comment(pr.repo_full_name, pr.pr_number, ready_msg)
 
@@ -306,9 +356,194 @@ async def launch_ephemeral_runbot(
     finally:
         if tunnel_proc and tunnel_proc.poll() is None:
             tunnel_proc.terminate()
+            try:
+                tunnel_proc.wait(timeout=5)
+            except Exception:
+                tunnel_proc.kill()
         _cleanup_containers(pg_container, odoo_container, net_name)
         if temp_checkout_dir:
             shutil.rmtree(temp_checkout_dir, ignore_errors=True)
+
+
+async def _wait_for_odoo_ready(
+    odoo_container: str,
+    local_port: int = 8069,
+    timeout_seconds: int = 45,
+) -> tuple[bool, str]:
+    """Attende che Odoo risponda su HTTP locale e verifica che il container non si sia arrestato."""
+    urls = (
+        f"http://127.0.0.1:{local_port}/web/health",
+        f"http://127.0.0.1:{local_port}/web/login",
+    )
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        for _ in range(timeout_seconds):
+            insp = _run_cmd(
+                ["docker", "inspect", "-f", "{{.State.Running}}", odoo_container]
+            )
+            if insp.returncode == 0 and insp.stdout.strip().lower() == "false":
+                logs = _run_cmd(["docker", "logs", "--tail", "80", odoo_container])
+                return False, f"{logs.stdout}\n{logs.stderr}".strip()
+
+            for url in urls:
+                try:
+                    resp = await client.get(url)
+                    if resp.status_code < 500:
+                        return True, ""
+                except Exception:
+                    pass
+            await asyncio.sleep(1)
+
+    logs = _run_cmd(["docker", "logs", "--tail", "80", odoo_container])
+    return False, f"{logs.stdout}\n{logs.stderr}".strip()
+
+
+async def _start_public_tunnel(
+    provider_setting: str = "auto",
+    local_port: int = 8069,
+) -> tuple[subprocess.Popen | None, str | None, str | None, str]:
+    """Avvia il tunnel HTTPS provando i provider configurati con fallback automatico."""
+    providers = resolve_tunnel_providers(provider_setting)
+    diagnostics: list[str] = []
+
+    for provider in providers:
+        print(f"[runbot] Tentativo apertura tunnel HTTPS con provider '{provider}'...", flush=True)
+        proc, url, log_text = await _start_single_tunnel(
+            provider=provider,
+            local_port=local_port,
+            timeout_seconds=35 if provider == "cloudflare" else 25,
+        )
+        if proc and url:
+            print(f"[runbot] Tunnel attivo ({provider}): {url}", flush=True)
+            return proc, url, provider, ""
+
+        tail = log_text.strip()[-800:] if log_text else "(nessun output)"
+        diag_entry = f"--- Provider: {provider} ---\n{tail}"
+        diagnostics.append(diag_entry)
+        print(f"[runbot] Provider '{provider}' fallito:\n{tail}", flush=True)
+
+    return None, None, None, "\n\n".join(diagnostics)
+
+
+async def _start_single_tunnel(
+    provider: str,
+    local_port: int,
+    timeout_seconds: int = 30,
+) -> tuple[subprocess.Popen | None, str | None, str]:
+    """Avvia un singolo provider di tunnel e attende l'emissione dell'URL HTTPS nei log."""
+    cmd: list[str]
+    try:
+        if provider == "cloudflare":
+            cloudflared_bin = _ensure_cloudflared_binary()
+            # --protocol http2 evita timeout QUIC/UDP 7844 nei runner GitHub Actions;
+            # 127.0.0.1 evita mismatch IPv6 (::1) vs IPv4 di Docker.
+            cmd = [
+                cloudflared_bin,
+                "tunnel",
+                "--no-autoupdate",
+                "--protocol",
+                "http2",
+                "--url",
+                f"http://127.0.0.1:{local_port}",
+            ]
+        elif provider == "localhost.run":
+            ssh_bin = shutil.which("ssh")
+            if not ssh_bin:
+                return None, None, "Client 'ssh' non installato nel runner."
+            cmd = [
+                ssh_bin,
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-T",
+                "-R",
+                f"80:127.0.0.1:{local_port}",
+                "nokey@localhost.run",
+            ]
+        elif provider == "serveo":
+            ssh_bin = shutil.which("ssh")
+            if not ssh_bin:
+                return None, None, "Client 'ssh' non installato nel runner."
+            cmd = [
+                ssh_bin,
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-T",
+                "-R",
+                f"80:127.0.0.1:{local_port}",
+                "serveo.net",
+            ]
+        else:
+            return None, None, f"Provider tunnel sconosciuto: {provider}"
+    except Exception as exc:
+        return None, None, f"Errore preparazione provider '{provider}': {exc}"
+
+    log_fd, log_path_str = tempfile.mkstemp(
+        prefix=f"runbot_tunnel_{provider}_", suffix=".log"
+    )
+    log_path = Path(log_path_str)
+    log_file = os.fdopen(log_fd, "w+", encoding="utf-8")
+
+    proc: subprocess.Popen | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+
+        for _ in range(timeout_seconds):
+            await asyncio.sleep(1)
+            log_file.flush()
+            content = log_path.read_text(encoding="utf-8", errors="replace")
+            url = extract_tunnel_url(provider, content)
+            if url:
+                # Breve controllo che il processo non sia terminato immediatamente
+                await asyncio.sleep(1)
+                if proc.poll() is None:
+                    log_file.close()
+                    return proc, url, content
+                break
+            if proc.poll() is not None:
+                break
+
+        log_file.flush()
+        content = log_path.read_text(encoding="utf-8", errors="replace")
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+        log_file.close()
+        return None, None, content
+    except Exception as exc:
+        if proc and proc.poll() is None:
+            proc.kill()
+        try:
+            log_file.close()
+        except Exception:
+            pass
+        return None, None, str(exc)
 
 
 def _prepare_pr_addons_dir(
@@ -348,18 +583,32 @@ def _prepare_pr_addons_dir(
 
 
 def _ensure_cloudflared_binary() -> str:
-    """Restituisce il percorso del binario `cloudflared`, scaricandolo se non è presente."""
+    """Restituisce il percorso del binario `cloudflared`, scaricandolo in modo sicuro se manca."""
     existing = shutil.which("cloudflared")
     if existing:
         return existing
 
-    target = Path("/tmp/cloudflared")
-    if target.exists():
+    target = Path(tempfile.gettempdir()) / "cloudflared"
+    if target.is_file() and target.stat().st_size > 1_000_000 and os.access(str(target), os.X_OK):
         return str(target)
 
-    url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-    _run_cmd(["curl", "-sSL", url, "-o", str(target)], check=True)
-    _run_cmd(["chmod", "+x", str(target)], check=True)
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+    url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch}"
+
+    tmp_download = Path(tempfile.gettempdir()) / f"cloudflared.download.{os.getpid()}"
+    res = _run_cmd(
+        ["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", url, "-o", str(tmp_download)]
+    )
+    if res.returncode != 0 or not tmp_download.is_file() or tmp_download.stat().st_size < 1_000_000:
+        if tmp_download.exists():
+            tmp_download.unlink()
+        raise RuntimeError(
+            f"Download di cloudflared fallito ({url}): {res.stderr.strip()}"
+        )
+
+    _run_cmd(["chmod", "+x", str(tmp_download)], check=True)
+    tmp_download.replace(target)
     return str(target)
 
 

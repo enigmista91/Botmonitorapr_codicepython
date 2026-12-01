@@ -22,7 +22,9 @@ from odoo_pr_bot.engine import evaluate_pull_request, format_markdown_report
 from odoo_pr_bot.models import ChangedFile, PRContext, Severity
 from odoo_pr_bot.runbot import (
     detect_pr_addon_names,
+    extract_tunnel_url,
     format_runbot_ready_comment,
+    resolve_tunnel_providers,
 )
 from odoo_pr_bot.webhook_server import verify_webhook_signature
 from odoo_pr_bot.workflow.commands import parse_comment_commands
@@ -316,5 +318,60 @@ def test_runbot_helpers() -> None:
     assert "https://demo-odoo-pr-42.trycloudflare.com/web/login?db=runbot_pr_42" in comment_md
     assert "`sale_order_custom`" in comment_md
     assert "`admin`" in comment_md
+
+
+def test_runbot_tunnel_url_extraction_and_fallback() -> None:
+    assert resolve_tunnel_providers("auto") == ["cloudflare", "localhost.run", "serveo"]
+    assert resolve_tunnel_providers("localhost.run") == ["localhost.run"]
+
+    cf_log = "2026-12-01 INF |  https://bright-panda-42.trycloudflare.com  |"
+    assert (
+        extract_tunnel_url("cloudflare", cf_log)
+        == "https://bright-panda-42.trycloudflare.com"
+    )
+
+    lhr_log = (
+        "authenticated as anonymous user\n"
+        "See docs at https://localhost.run/docs\n"
+        "a1b2c3d4e5.lhr.life tunneled with tls termination, https://a1b2c3d4e5.lhr.life\n"
+    )
+    assert (
+        extract_tunnel_url("localhost.run", lhr_log)
+        == "https://a1b2c3d4e5.lhr.life"
+    )
+
+    serveo_log = "Forwarding HTTP traffic from https://my-odoo-pr.serveo.net\n"
+    assert (
+        extract_tunnel_url("serveo", serveo_log) == "https://my-odoo-pr.serveo.net"
+    )
+
+
+@pytest.mark.asyncio
+async def test_runbot_tunnel_auto_fallback(monkeypatch) -> None:
+    import odoo_pr_bot.runbot as runbot_mod
+
+    called_providers = []
+
+    class DummyProc:
+        def poll(self):
+            return None
+
+    async def fake_start_single(provider: str, local_port: int, timeout_seconds: int = 30):
+        called_providers.append(provider)
+        if provider == "cloudflare":
+            return None, None, "failed to request quick Tunnel: 429 Too Many Requests"
+        if provider == "localhost.run":
+            return DummyProc(), "https://abc12345.lhr.life", "ok"
+        return None, None, "unexpected"
+
+    monkeypatch.setattr(runbot_mod, "_start_single_tunnel", fake_start_single)
+    proc, url, provider_used, diag = await runbot_mod._start_public_tunnel("auto", 8069)
+    assert called_providers == ["cloudflare", "localhost.run"]
+    assert proc is not None
+    assert url == "https://abc12345.lhr.life"
+    assert provider_used == "localhost.run"
+    assert diag == ""
+
+
 
 

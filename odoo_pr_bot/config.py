@@ -89,6 +89,9 @@ class BotConfig:
     runbot_duration_minutes: int = field(
         default_factory=lambda: int(os.getenv("RUNBOT_DURATION_MINUTES", "30"))
     )
+    runbot_tunnel_provider: str = field(
+        default_factory=lambda: os.getenv("RUNBOT_TUNNEL_PROVIDER", "auto").lower()
+    )
 
     def resolve_series_for_branch(self, base_branch: str | None) -> str:
         """Determina la serie Odoo target in base al branch della PR (18.0, 19.0, 20.0)."""

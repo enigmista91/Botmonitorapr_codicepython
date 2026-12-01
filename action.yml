@@ -50,6 +50,10 @@ inputs:
     description: "Durata in minuti dell'istanza Runbot (default: 30)"
     required: false
     default: "30"
+  runbot_tunnel_provider:
+    description: "Provider tunnel HTTPS per Runbot: auto (cloudflare -> localhost.run -> serveo), cloudflare, localhost.run, serveo"
+    required: false
+    default: "auto"
 
 runs:
   using: "composite"
@@ -80,5 +84,6 @@ runs:
         OPENAI_API_KEY: ${{ inputs.openai_api_key }}
         RUNBOT_AUTO_START: ${{ inputs.runbot_auto_start }}
         RUNBOT_DURATION_MINUTES: ${{ inputs.runbot_duration_minutes }}
+        RUNBOT_TUNNEL_PROVIDER: ${{ inputs.runbot_tunnel_provider }}
       run: |
         "${{ runner.temp }}/odoo-bot-venv/bin/python" -m odoo_pr_bot.cli github-action
